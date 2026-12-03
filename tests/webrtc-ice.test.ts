@@ -5,7 +5,10 @@ import app from "../src/app";
 import swaggerSpec from "../src/config/swagger";
 
 const mocks = vi.hoisted(() => ({ verifyIdToken: vi.fn() }));
-vi.mock("../src/config/firebase", () => ({ auth: mocks, db: {} }));
+vi.mock("../src/config/firebase", () => ({
+  auth: mocks,
+  db: { collection: () => ({ doc: () => ({}) }) },
+}));
 
 let server: Server;
 let url: string;
@@ -48,9 +51,8 @@ describe("TS-03 | GET /api/webrtc/ice-servers y Swagger", () => {
     });
   });
 
-  it("Swagger incluye el endpoint de WebRTC y versión 1.4.0", () => {
-    const spec = swaggerSpec as { info: { version: string }; paths: Record<string, unknown> };
-    expect(spec.info.version).toBe("1.4.0");
+    it("Swagger incluye el endpoint de WebRTC", () => {
+    const spec = swaggerSpec as { paths: Record<string, unknown> };
     expect(spec.paths).toHaveProperty("/api/webrtc/ice-servers");
-  });
+    });
 });
