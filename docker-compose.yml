@@ -9,22 +9,41 @@ services:
     environment:
       - PORT=3000
       - GOOGLE_APPLICATION_CREDENTIALS=/app/credentials/serviceAccountKey.json
+      - STUN_URLS=${STUN_URLS:-stun:free.expressturn.com:3478,stun:stun.l.google.com:19302}
+      - TURN_URLS=${TURN_URLS:-}
+      - TURN_USERNAME=${TURN_USERNAME:-}
+      - TURN_CREDENTIAL=${TURN_CREDENTIAL:-}
     volumes:
       - ./credentials:/app/credentials:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
     networks:
       - salon-network
 
   realtime:
     build: ./backend-realtime
+    container_name: backend-realtime
     ports:
       - "3001:3001"
     environment:
       PORT: "3001"
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:8080}
       GOOGLE_APPLICATION_CREDENTIALS: /app/credentials/serviceAccountKey.json
+      STUN_URLS: ${STUN_URLS:-stun:free.expressturn.com:3478,stun:stun.l.google.com:19302}
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_USERNAME: ${TURN_USERNAME:-}
+      TURN_CREDENTIAL: ${TURN_CREDENTIAL:-}
     volumes:
       - ./credentials:/app/credentials:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
     networks:
       - salon-network
@@ -33,7 +52,6 @@ services:
     build:
       context: ../Frontend-Collaborative-study-room-platform/frontend
       dockerfile: Dockerfile
-      # Vite incrusta estas variables al construir; se leen del archivo .env de esta carpeta
       args:
         VITE_API_URL: http://localhost:3000
         VITE_REALTIME_URL: http://localhost:3001
