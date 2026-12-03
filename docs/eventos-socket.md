@@ -45,3 +45,36 @@ Los tres eventos requieren callback de ACK (`emitWithAck` lo proporciona). En er
 **Historial.** `GET /api/rooms/:id/messages?limit=50` devuelve `{success,messages,nextBefore}`. Cada página ya viene de antigua a reciente. Anteponer las páginas anteriores (`?limit=50&before=<nextBefore>`) hasta recibir `null`; una sala vacía devuelve `[]`. Tras recuperar la red, cargar páginas hasta alcanzar el último ID conocido y combinar con los eventos recibidos durante la carga, sin duplicar por ID. `400 INVALID_CURSOR` pide reiniciar la consulta. Los errores de validación del límite devuelven `400 INVALID_LIMIT`.
 
 **Comprobación en producción:** abrir sesiones A y B en una sala y C en otra. Enviar desde A: cotejar el ID del ACK con el evento de B y el documento `messages/{id}` en Firestore; C no debe recibirlo. Cerrar la sesión B y comprobar `presence:left` en A. Repetir la conexión sin token y el ingreso con un ID inexistente para comprobar los errores. Registrar la URL y los resultados reales en el DUE.
+
+---
+
+# Contrato Socket.IO · Sprint 4 (TS-03: Señalización WebRTC y Estado AV)
+
+Extensión incremental sobre el contrato del Sprint 3 en el mismo namespace `/` y path `/socket.io`.
+
+## 1. Admisión a sala (`room:join`) y configuración ICE
+
+El evento `room:join` acepta opcionalmente el estado inicial de medios del cliente:
+
+- **Cliente → Servidor:** `{ roomId, audioEnabled?: boolean, videoEnabled?: boolean }` (por defecto `false` si se omiten).
+- **ACK de éxito:**
+  ```json
+  {
+    "ok": true,
+    "roomId": "p3Ln8QsWv5YdK2xJm7Rc",
+    "members": ["uidA", "uidB"],
+    "participants": [
+      {
+        "uid": "uidA",
+        "username": "ana_23",
+        "displayName": "Ana María Gómez",
+        "avatarUrl": "https://...",
+        "audioEnabled": true,
+        "videoEnabled": false
+      }
+    ],
+    "iceServers": [
+      { "urls": "stun:free.expressturn.com:3478" },
+      { "urls": "turn:free.expressturn.com:3478", "username": "...", "credential": "..." }
+    ]
+  }

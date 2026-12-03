@@ -14,12 +14,15 @@ const options: swaggerJsdoc.Options = {
     openapi: "3.0.0",
     info: {
       title: "API · Salón de Estudio Colaborativo",
-      version: "1.3.0",
+      version: "1.4.0",
       description: [
         "API REST del Salón de Estudio Colaborativo (Proyecto Integrador I, Grupo 3).",
         "",
         "**Autenticación:** el frontend inicia sesión con Firebase Authentication (correo o Google) y envía el",
         "ID token en el encabezado `Authorization: Bearer <token>`. Las rutas privadas responden 401 sin un token válido.",
+        "",
+        "**Tiempo real y WebRTC (TS-02 / TS-03):** la señalización P2P (SDP offers/answers, ICE candidates) y",
+        "la sincronización de presencia/micrófono/cámara se ejecutan en el servicio Socket.IO independiente (`docs/eventos-socket.md`).",
         "",
         "**Errores:** todas las respuestas de error tienen `success: false`, un `code` estable para el frontend y un",
         "`message` en español listo para mostrar. Los errores de validación incluyen `errors` con el campo y cómo corregirlo."
@@ -38,6 +41,8 @@ const options: swaggerJsdoc.Options = {
     tags: [
       { name: "Authentication", description: "Creación de cuentas y verificación de sesión (TS-01)" },
       { name: "Users", description: "Perfiles de usuario guardados en Firestore (TS-01)" },
+      { name: "Salas", description: "Gestión de salas e historial de chat (TS-02, US-06 a US-11)" },
+      { name: "WebRTC", description: "Configuración de servidores STUN/TURN para conexión P2P (TS-03, US-12)" },
       { name: "Firebase", description: "Base técnica: conexión con Firestore (TS-00)" },
       { name: "Health", description: "Estado del servidor" }
     ],
@@ -51,6 +56,30 @@ const options: swaggerJsdoc.Options = {
         },
       },
       schemas: {
+        IceServer: {
+          type: "object",
+          required: ["urls"],
+          properties: {
+            urls: {
+              oneOf: [
+                { type: "string", example: "stun:free.expressturn.com:3478" },
+                { type: "array", items: { type: "string" } }
+              ]
+            },
+            username: { type: "string", example: "turn_user" },
+            credential: { type: "string", example: "********" }
+          }
+        },
+        IceServersResponse: {
+          type: "object",
+          properties: {
+            success: { type: "boolean", example: true },
+            iceServers: {
+              type: "array",
+              items: { $ref: "#/components/schemas/IceServer" }
+            }
+          }
+        },
         UserProfile: {
           type: "object",
           properties: {
