@@ -51,8 +51,9 @@ describe("TS-03 | GET /api/webrtc/ice-servers y Swagger", () => {
     });
   });
 
-    it("Swagger incluye el endpoint de WebRTC", () => {
-    const spec = swaggerSpec as { paths: Record<string, unknown> };
+  it("Swagger incluye el endpoint de WebRTC y versión 1.4.0", () => {
+    const spec = swaggerSpec as { info: { version: string }; paths: Record<string, unknown> };
+    expect(spec.info.version).toBe("1.4.0");
     expect(spec.paths).toHaveProperty("/api/webrtc/ice-servers");
-    });
+  });
 });
