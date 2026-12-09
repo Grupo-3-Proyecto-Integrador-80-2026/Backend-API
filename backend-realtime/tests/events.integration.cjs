@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { once } = require("node:events");
 const { createServer } = require("node:http");
 const { io: connect } = require("socket.io-client");
-const { createSocketServer } = require("../dist/socket");
+const { createSocketServer, parseOrigins } = require("../dist/socket");
 const { registerRoomEvents, EventError } = require("../dist/events");
 const { loadIceServers } = require("../dist/ice");
 
@@ -380,4 +380,74 @@ test("US-13 y US-14: estados AV y pantalla compartida con 4 participantes, llega
   await luisLeft;
   assert.deepEqual(order, [["screen:stopped", "luis", "left"], ["presence:left", "luis"]]);
   assert.equal((await sol.emitWithAck("room:join", { roomId: room })).presenterUid, null);
+});
+
+test("S5-C07: aviso antes de vencer el token, renovación sin cortar la conexión y vencimiento", { timeout: 10000 }, async (t) => {
+  // El token de prueba es "uid@segundos": el UID y cuántos segundos le quedan.
+  const http = createServer();
+  const io = createSocketServer(
+    http,
+    "http://localhost",
+    async (token) => {
+      const [uid, seconds] = token.split("@");
+      if (!uid || !seconds) throw Error();
+      return { uid, exp: Math.floor(Date.now() / 1000) + Number(seconds) };
+    },
+    { renewNoticeMs: 1500 }
+  );
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  t.after(() => io.close());
+
+  const connectUser = async (token) => {
+    const s = connect(`http://127.0.0.1:${http.address().port}`, {
+      auth: { token },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+    t.after(() => s.disconnect());
+    await once(s, "connect");
+    return s;
+  };
+
+  const ana = await connectUser("ana@3");
+  const [warning] = await once(ana, "auth:expiring");
+  assert.ok(Date.parse(warning.expiresAt) > Date.now());
+
+  assert.equal((await ana.emitWithAck("auth:renew", {})).code, "AUTH_REQUIRED");
+  assert.equal((await ana.emitWithAck("auth:renew", { token: "malo" })).code, "INVALID_TOKEN");
+  assert.equal((await ana.emitWithAck("auth:renew", { token: "luis@3600" })).code, "TOKEN_UID_MISMATCH");
+  // Reenviar el mismo token (o uno en caché) no alarga la sesión ni repite el aviso
+  let warnings = 0;
+  ana.on("auth:expiring", () => { warnings++; });
+  assert.equal((await ana.emitWithAck("auth:renew", { token: "ana@1" })).code, "TOKEN_NOT_NEWER");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(warnings, 0);
+  const renewed = await ana.emitWithAck("auth:renew", { token: "ana@3600" });
+  assert.equal(renewed.ok, true);
+  assert.ok(Date.parse(renewed.expiresAt) > Date.now() + 3500 * 1000);
+
+  // Sin renovar, el servidor cierra la conexión al vencer el token
+  const luis = await connectUser("luis@1");
+  const [reason] = await once(luis, "disconnect");
+  assert.equal(reason, "io server disconnect");
+
+  // Ana renovó a tiempo: sigue conectada después de su vencimiento original
+  await new Promise((resolve) => setTimeout(resolve, 3200));
+  assert.equal(ana.connected, true);
+});
+
+test("S5-C07: FRONTEND_ORIGIN acepta varios orígenes y vistas previas de Vercel", () => {
+  const allowed = parseOrigins(
+    "https://miniproyecto-2-inky.vercel.app/, https://miniproyecto-2-*-grupo3.vercel.app"
+  );
+  assert.equal(allowed("https://miniproyecto-2-inky.vercel.app"), true);
+  assert.equal(allowed("https://miniproyecto-2-git-feature-us-14-grupo3.vercel.app"), true);
+  assert.equal(allowed("https://miniproyecto-2-a1b2c3d4e-grupo3.vercel.app"), true);
+  assert.equal(allowed("https://miniproyecto-2-x-otro.vercel.app"), false);
+  assert.equal(allowed("https://evil.com/?https://miniproyecto-2-inky.vercel.app"), false);
+  assert.equal(allowed("https://miniproyecto-2-a.b-grupo3.vercel.app"), false);
+  assert.equal(allowed("http://miniproyecto-2-inky.vercel.app"), false);
+  assert.equal(allowed(undefined), true);
+  assert.throws(() => parseOrigins(" , "));
 });

@@ -15,8 +15,17 @@ const app = initializeApp();
 
 const http = createServer((req, res) => {
   if (req.method === "GET" && req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", iceServersConfigured: iceServers.length }));
+    // Público y sin datos personales: Swagger UI lo puede consultar desde otro origen.
+    res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
+    // Conexiones activas: sirve de evidencia durante la prueba de estabilidad (S5-C07).
+    res.end(
+      JSON.stringify({
+        status: "ok",
+        iceServersConfigured: iceServers.length,
+        connections: io.engine.clientsCount,
+        uptimeSeconds: Math.round(process.uptime()),
+      })
+    );
   } else {
     res.writeHead(404).end();
   }

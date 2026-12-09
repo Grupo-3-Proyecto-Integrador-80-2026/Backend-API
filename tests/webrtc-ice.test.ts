@@ -51,9 +51,18 @@ describe("TS-03 | GET /api/webrtc/ice-servers y Swagger", () => {
     });
   });
 
-  it("Swagger incluye el endpoint de WebRTC y versión 1.4.0", () => {
-    const spec = swaggerSpec as { info: { version: string }; paths: Record<string, unknown> };
-    expect(spec.info.version).toBe("1.4.0");
+  it("Swagger incluye el endpoint de WebRTC, el servicio de tiempo real y versión 1.5.0", () => {
+    const spec = swaggerSpec as {
+      info: { version: string; description: string };
+      paths: Record<string, { servers?: { url: string }[] }>;
+      tags: { name: string; externalDocs?: { url: string } }[];
+    };
+    expect(spec.info.version).toBe("1.5.0");
     expect(spec.paths).toHaveProperty("/api/webrtc/ice-servers");
+    expect(spec.paths["/health"].servers?.[0].url).toBe("https://salon-backend-realtime-indl.onrender.com");
+    expect(spec.tags.find((tag) => tag.name === "Tiempo real")?.externalDocs?.url).toMatch(/eventos-socket\.md$/);
+    for (const event of ["screen:start", "screen:stopped", "auth:renew", "media:updated"]) {
+      expect(spec.info.description).toContain(event);
+    }
   });
 });
