@@ -207,7 +207,7 @@ socket.on("auth:expiring", async () => {
 });
 ```
 
-- El token nuevo debe ser del **mismo usuario**; si no, `TOKEN_UID_MISMATCH`.
+- El token nuevo debe ser del **mismo usuario** (si no, `TOKEN_UID_MISMATCH`) y vencer después del actual (si no, `TOKEN_NOT_NEWER`). Por eso se pide con `getIdToken(true)` y no con `getIdToken()`, que puede devolver el de caché.
 - Si el cliente no renueva, el servidor cierra el socket al vencer (`io server disconnect`), como antes.
 - Al conectar, pedir `getIdToken(true)` en el callback `auth` da una hora completa desde el inicio.
 
@@ -290,7 +290,7 @@ socket.on("auth:expiring", async () => {
 | Código | Eventos | Significa |
 |---|---|---|
 | `INVALID_ROOM_ID` | Todos los de sala | `roomId` no tiene 20 caracteres alfanuméricos. |
-| `ROOM_NOT_FOUND` | `room:join` | La sala no existe o se está eliminando. |
+| `ROOM_NOT_FOUND` | `room:join`, `message:send` | La sala no existe o se está eliminando. |
 | `ACCOUNT_INACTIVE` | `room:join`, `message:send` | Usuario sin perfil o con la cuenta en eliminación. |
 | `NOT_IN_ROOM` | Todos menos `room:join` y `auth:renew` | El socket no está en esa sala. |
 | `DISCONNECTED` | `room:join` | El socket se desconectó mientras entraba. |
@@ -305,6 +305,7 @@ socket.on("auth:expiring", async () => {
 | `AUTH_REQUIRED` | `auth:renew` | Falta el token. |
 | `INVALID_TOKEN` | `auth:renew` | Firebase no aceptó el token. |
 | `TOKEN_UID_MISMATCH` | `auth:renew` | El token es de otro usuario. |
+| `TOKEN_NOT_NEWER` | `auth:renew` | El token no vence después del actual (por ejemplo, uno en caché). Pedirlo con `getIdToken(true)`. |
 | `INTERNAL_ERROR` | Todos | Fallo inesperado del servidor (queda en los logs). |
 
 Un timeout del cliente en `message:send` no confirma si el mensaje se guardó; el reenvío no es idempotente.
