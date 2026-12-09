@@ -1,248 +1,346 @@
-# Contrato Socket.IO y Señalización WebRTC · Sprints 3 y 4
+# Contrato de tiempo real · Socket.IO y WebRTC (Sprints 3 a 5)
 
 Namespace `/`, path `/socket.io`, cliente Socket.IO 4.x. Conectar a la URL HTTPS del servicio **realtime** (`https://salon-backend-realtime-indl.onrender.com` en producción).
 
-El token de Firebase Authentication viaja en `auth.token`, nunca en la URL ni en los eventos de sala. Si falta el token, `connect_error.message` vale `AUTH_REQUIRED`; si Firebase no logra verificarlo o está revocado, `INVALID_TOKEN`. Cuando el token expira, el servidor desconecta el socket: el cliente debe solicitar un token vigente (`getIdToken(true)`), reconectar y volver a emitir `room:join`.
+| Sprint | Qué agregó |
+|---|---|
+| 3 | Salas, presencia y chat (`room:*`, `presence:*`, `message:*`) |
+| 4 | Señalización WebRTC (`webrtc:*`) y estado de micrófono y cámara (`media:*`) |
+| 5 | Quién presenta la pantalla (`screen:*`) y renovación del token sin cortar la llamada (`auth:*`) |
+
+**Autenticación.** El token de Firebase Authentication viaja en `auth.token` del handshake, nunca en la URL ni en los eventos de sala. Si falta, `connect_error.message` vale `AUTH_REQUIRED`; si Firebase no lo acepta o está revocado, `INVALID_TOKEN`. Dos minutos antes de que venza, el servidor envía `auth:expiring` y el cliente responde con `auth:renew` (sección 6). Si no lo renueva, el servidor cierra el socket al vencer.
+
+**ACK obligatorio.** Todos los eventos cliente → servidor esperan un callback de ACK (`socket.timeout(8000).emitWithAck(...)`). **Un evento enviado sin callback se ignora.** Toda respuesta trae `ok: true` o `ok: false` con un `code` (sección 7).
 
 ---
 
-## 1. Arquitectura de conexión P2P y señalización (S4-C06)
+## 1. Arquitectura
 
-El multimedia (**audio y video**) viaja **directo P2P (malla WebRTC)** entre navegadores usando `STUN`/`TURN` (ExpressTURN configurado por variables de entorno en el servidor) para atravesar NAT/firewalls entre redes distintas (Wi-Fi y datos móviles). El servidor Socket.IO (`backend-realtime`) nunca procesa audio ni video: solo autentica, mantiene el estado de la sala y retransmite ofertas SDP, respuestas SDP, candidatos ICE y estados de micrófono/cámara.
+El audio, el video y la pantalla compartida viajan **directo entre navegadores** (malla WebRTC P2P), con STUN y TURN para atravesar NAT y firewalls. El servidor Socket.IO nunca procesa multimedia: autentica, guarda el estado de la sala en memoria y retransmite la señalización y los estados.
 
 ```mermaid
 flowchart LR
-    subgraph ClienteA["Navegador A (Wi-Fi)"]
-        MediaA["MediaStream / RTCPeerConnection"]
+    subgraph ClienteA["Navegador A"]
+        MediaA["Cámara, micrófono o pantalla\nRTCPeerConnection"]
     end
 
-    subgraph ClienteB["Navegador B (Datos móviles)"]
-        MediaB["MediaStream / RTCPeerConnection"]
+    subgraph ClienteB["Navegador B"]
+        MediaB["Cámara, micrófono o pantalla\nRTCPeerConnection"]
     end
 
-    subgraph Render["Backend en Render (Docker)"]
-        API["Backend API REST\nGET /api/webrtc/ice-servers\nGET /api/rooms/:id/messages"]
-        RT["Backend Realtime (Socket.IO)\nroom:join · webrtc:* · media:state"]
+    subgraph Render["Render (Docker)"]
+        API["API REST\nGET /api/webrtc/ice-servers\nGET /api/rooms/:id/messages"]
+        RT["Tiempo real (Socket.IO)\nroom · presence · media · screen · webrtc · auth"]
     end
 
-    TURN["ExpressTURN (STUN / TURN)\nstun:free.expressturn.com:3478\nturn:free.expressturn.com:3478,80,443"]
+    DB[("Firestore")]
+    TURN["STUN / TURN\n(credenciales en variables de entorno)"]
 
-    ClienteA <-- "1. Auth Bearer + ICE / Historial" --> API
-    ClienteB <-- "1. Auth Bearer + ICE / Historial" --> API
-    ClienteA <-- "2. Señalización SDP / ICE + Estados AV" --> RT
-    ClienteB <-- "2. Señalización SDP / ICE + Estados AV" --> RT
-    MediaA <== "3. Audio y Video P2P directo (o relay TURN si hay NAT estricto)" ==> MediaB
-    MediaA -. "ICE candidates (srflx / relay)" .- TURN
-    MediaB -. "ICE candidates (srflx / relay)" .- TURN
+    ClienteA <-- "1. HTTPS + Bearer token" --> API
+    ClienteB <-- "1. HTTPS + Bearer token" --> API
+    API --- DB
+    RT --- DB
+    ClienteA <-- "2. Señalización y estados" --> RT
+    ClienteB <-- "2. Señalización y estados" --> RT
+    MediaA <== "3. Audio, video y pantalla P2P (o relay TURN)" ==> MediaB
+    MediaA -. "candidatos ICE" .- TURN
+    MediaB -. "candidatos ICE" .- TURN
 ```
 
-### Flujo de secuencia al entrar, negociar P2P, cambiar AV y salir
+**Cómo leerlo:** el frontend nunca habla con Firestore; todo pasa por la API REST o por el servidor de tiempo real (flechas 1 y 2). Lo pesado, el audio y el video, va directo entre navegadores (flecha 3).
+
+### Estado que guarda el servidor por sala
+
+| Dato | Dónde | Se limpia cuando |
+|---|---|---|
+| Participantes con `audioEnabled`, `videoEnabled` y `screenSharing` | Memoria del servicio | Se va la última pestaña de ese usuario |
+| Quién presenta (`presenterUid`), uno por sala | Memoria del servicio | Detiene la presentación, cierra la pestaña que presenta o sale de la sala |
+| Mensajes del chat | Firestore | Se elimina la sala o la cuenta |
+
+Por guardar el estado en memoria, Render debe tener **una sola instancia** del servicio.
+
+---
+
+## 2. Entrar a la sala y llegada tardía
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor A as Participante A (ya en sala)
-    participant RT as backend-realtime (Socket.IO)
-    actor B as Participante B (entra después)
+    actor A as Ana (ya en la sala, presentando, micrófono apagado)
+    participant RT as Tiempo real
+    actor B as Beto (entra después)
 
     B->>RT: room:join { roomId }
-    RT-->>B: ACK { ok: true, members, participants (con audio/video), iceServers }
-    RT-->>A: presence:joined { roomId, uid: B, participant }
+    RT-->>B: ACK { ok, members, participants, presenterUid: "ana", iceServers }
+    Note over B: Beto ve desde el primer momento<br/>el micrófono tachado de Ana y «Ana está presentando»
+    RT-->>A: presence:joined { roomId, uid: "beto", participant }
 
-    Note over A,B: El recién llegado (B) inicia ofertas hacia cada participante previo
-    B->>RT: webrtc:offer { roomId, to: A, sdp }
-    RT-->>A: webrtc:offer { roomId, from: B, sdp }
+    Note over A,B: Quien entra ofrece a cada participante que ya estaba
+    B->>RT: webrtc:offer { roomId, to: "ana", sdp }
+    RT-->>A: webrtc:offer { roomId, from: "beto", fromSocketId, sdp }
+    A->>RT: webrtc:answer { roomId, to: "beto", sdp }
+    RT-->>B: webrtc:answer { roomId, from: "ana", fromSocketId, sdp }
 
-    A->>RT: webrtc:answer { roomId, to: B, sdp }
-    RT-->>B: webrtc:answer { roomId, from: A, sdp }
+    loop Trickle ICE, en paralelo
+        B->>RT: webrtc:ice-candidate { roomId, to: "ana", candidate }
+        RT-->>A: webrtc:ice-candidate { roomId, from: "beto", candidate }
+        A->>RT: webrtc:ice-candidate { roomId, to: "beto", candidate }
+        RT-->>B: webrtc:ice-candidate { roomId, from: "ana", candidate }
+    end
+    Note over A,B: Conexión P2P lista. Ana envía su pantalla por la pista de video
+```
 
-    loop Trickle ICE (en paralelo durante la negociación)
-        B->>RT: webrtc:ice-candidate { roomId, to: A, candidate }
-        RT-->>A: webrtc:ice-candidate { roomId, from: B, candidate }
-        A->>RT: webrtc:ice-candidate { roomId, to: B, candidate }
-        RT-->>B: webrtc:ice-candidate { roomId, from: A, candidate }
+**Cómo leerlo:** Beto no espera ningún evento para saber el estado de la sala: todo llega en la respuesta de `room:join` (paso 2). Luego negocia la conexión directa con cada participante (pasos 4 a 7).
+
+---
+
+## 3. Micrófono y cámara (US-13)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Ana
+    participant RT as Tiempo real
+    actor O as Los demás
+
+    Note over A: Apaga el micrófono: track.stop() y replaceTrack(null)
+    A->>RT: media:state { roomId, audioEnabled: false, videoEnabled: true }
+    RT-->>A: ACK { ok, roomId, uid, audioEnabled: false, videoEnabled: true }
+    RT-->>O: media:updated { roomId, uid: "ana", audioEnabled: false, videoEnabled: true }
+    Note over O: Muestran el micrófono de Ana tachado
+```
+
+- El corte es real porque el navegador detiene la pista (`track.stop()`) y la retira del emisor (`RTCRtpSender.replaceTrack(null)`). El evento solo actualiza los íconos.
+- `media:state` acepta uno o los dos campos. Si el estado no cambió (doble clic, reintento tras un timeout), el servidor responde el ACK pero **no** vuelve a difundir `media:updated`.
+- `videoEnabled` es siempre el estado de la **cámara**, aunque la persona esté presentando su pantalla.
+
+---
+
+## 4. Pantalla compartida (US-14)
+
+La pantalla **reemplaza la pista de video** en las conexiones que ya existen, con `RTCRtpSender.replaceTrack()`. No se crea una conexión nueva ni se renegocia SDP, así que la llamada no se corta. El servidor solo guarda quién presenta, para que todos, incluido quien entra tarde, lo sepan.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Ana
+    participant RT as Tiempo real
+    actor O as Los demás
+
+    A->>A: getDisplayMedia()
+    alt Cancela el selector o el navegador no lo permite
+        Note over A: No se envía nada. La sala no cambia
+    else Elige una pantalla
+        A->>RT: screen:start { roomId }
+        alt Otra persona ya presenta
+            RT-->>A: ACK { ok: false, code: "SCREEN_SHARE_BUSY", presenterUid }
+            Note over A: Detiene la captura y avisa «Luis ya está presentando»
+        else Nadie presenta
+            RT-->>A: ACK { ok, roomId, presenterUid: "ana" }
+            RT-->>O: screen:started { roomId, uid: "ana" }
+            Note over A,O: Ana: replaceTrack(pantalla) en cada conexión<br/>Los demás: «Ana está presentando», su recuadro pasa a principal
+        end
     end
 
-    Note over A,B: Conexión P2P de audio/video establecida
-
-    B->>RT: media:state { roomId, audioEnabled: false, videoEnabled: true }
-    RT-->>B: ACK { ok: true, media: { uid: B, audioEnabled: false, videoEnabled: true } }
-    RT-->>A: media:updated { roomId, uid: B, audioEnabled: false, videoEnabled: true }
-
-    B->>RT: room:leave { roomId } (o disconnect)
-    RT-->>A: presence:left { roomId, uid: B }
-    Note over A: A cierra RTCPeerConnection de B y retira su video
+    Note over A: Detiene desde la app o desde el botón del navegador (track.onended)
+    A->>A: replaceTrack(cámara si estaba encendida, si no null)
+    A->>RT: screen:stop { roomId }
+    RT-->>A: ACK { ok, roomId, presenterUid: null }
+    RT-->>O: screen:stopped { roomId, uid: "ana", reason: "stopped" }
 ```
+
+**Cómo leerlo:** primero se pide permiso al navegador y luego al servidor. Así, cancelar el selector no deja rastro en la sala (escenario «Cancelación»), y si alguien ya presenta, la captura se detiene antes de enviarla.
+
+Reglas:
+
+1. **Una persona presenta a la vez.** Si otra ya presenta, `screen:start` responde `SCREEN_SHARE_BUSY` con `presenterUid`.
+2. **Repetir no duplica.** Un segundo `screen:start` de quien ya presenta y un `screen:stop` de quien no presenta responden `ok: true` sin difundir nada. Detener dos veces (botón de la app y luego el del navegador) no es un error.
+3. **Salir termina la presentación.** Si se cierra la pestaña que presenta, se pierde la red o se sale de la sala, los demás reciben `screen:stopped` con `reason: "left"`, **antes** de `presence:left`.
+4. **Pestañas.** La presentación pertenece a la pestaña (socket) que la inició. Otra pestaña del mismo usuario recibe `SCREEN_SHARE_BUSY` y no puede detenerla.
+5. **Sin soporte.** Si `navigator.mediaDevices?.getDisplayMedia` no existe (por ejemplo, en celular), el botón aparece deshabilitado con la explicación y no se envía ningún evento.
+6. **Quien entra mientras alguien presenta.** El presentador responde la oferta del recién llegado con la pantalla ya puesta en la pista de video. Por eso la pista local de video del presentador debe ser la pantalla mientras presenta.
 
 ---
 
-## 2. Ejemplo base de conexión e integración en el cliente
+## 5. Salir de la sala
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Ana (presentando)
+    participant RT as Tiempo real
+    actor O as Los demás
+
+    A->>RT: room:leave { roomId } (o cierra la pestaña o pierde la red)
+    RT-->>O: screen:stopped { roomId, uid: "ana", reason: "left" }
+    RT-->>O: presence:left { roomId, uid: "ana" }
+    Note over O: Quitan la pantalla, cierran la RTCPeerConnection de Ana y retiran su recuadro
+```
+
+**Regla de cierre limpio:** al recibir `presence:left` o `room:deleted`, al salir con `room:leave` o al desmontar la sala, el cliente ejecuta `peerConnection.close()` con ese par y detiene sus pistas locales (`track.stop()`).
+
+---
+
+## 6. Renovar el token sin cortar la llamada (S5-C07)
+
+El token de Firebase dura una hora. Antes del Sprint 5, al vencer, el servidor cerraba el socket y el cliente rehacía toda la llamada. Ahora se renueva en caliente:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Cliente
+    participant RT as Tiempo real
+
+    Note over RT: Faltan 2 minutos para que venza el token
+    RT-->>C: auth:expiring { expiresAt }
+    C->>C: user.getIdToken(true)
+    C->>RT: auth:renew { token }
+    RT-->>C: ACK { ok, expiresAt }
+    Note over C,RT: La conexión y la llamada siguen igual
+```
 
 ```js
-import { io } from "socket.io-client";
-
-const socket = io(import.meta.env.VITE_REALTIME_URL, {
-  auth: async (callback) => {
-    const token = await user.getIdToken();
-    callback({ token });
-  },
-});
-
-// Conservar el roomId mientras el usuario permanezca en la sala.
-// Registrar los listeners una sola vez y retirarlos al desmontar la pantalla.
-socket.on("connect", async () => {
-  try {
-    const ack = await socket.timeout(8000).emitWithAck("room:join", { roomId });
-    if (!ack.ok) {
-      return ack.code === "ROOM_NOT_FOUND" ? volverAlPanel() : mostrarError(ack.code);
-    }
-
-    // Sprint 3: ack.members (string[])
-    // Sprint 4: ack.participants (perfiles + estado AV inicial) y ack.iceServers (STUN/TURN)
-    actualizarParticipantes(ack.participants ?? ack.members);
-    configurarIceServers(ack.iceServers);
-    await sincronizarHistorial(roomId); // GET /api/rooms/:id/messages
-  } catch {
-    mostrarError("No se pudo sincronizar. Reintenta.");
-  }
-});
-
-socket.on("room:deleted", ({ roomId: id }) => {
-  if (id === roomId) {
-    cerrarTodasLasConexionesWebRTC();
-    avisar("El anfitrión eliminó la sala.");
-    volverAlPanel();
-  }
-});
-
-socket.on("disconnect", (reason) => {
-  if (reason === "io server disconnect" && user) {
-    socket.connect(); // auth vuelve a pedir un token vigente
-  }
+socket.on("auth:expiring", async () => {
+  const token = await user.getIdToken(true);
+  const ack = await socket.timeout(8000).emitWithAck("auth:renew", { token });
+  if (!ack.ok) console.warn("No se pudo renovar la sesión:", ack.code);
 });
 ```
 
-> **Regla de cierre limpio:** al recibir `presence:left`, `room:deleted`, salir con `room:leave` o desmontar el componente de la sala, el cliente debe ejecutar `peerConnection.close()` sobre el par correspondiente y detener los `MediaStreamTrack` locales (`track.stop()`).
+- El token nuevo debe ser del **mismo usuario**; si no, `TOKEN_UID_MISMATCH`.
+- Si el cliente no renueva, el servidor cierra el socket al vencer (`io server disconnect`), como antes.
+- Al conectar, pedir `getIdToken(true)` en el callback `auth` da una hora completa desde el inicio.
 
 ---
 
-## 3. Eventos Cliente → Servidor (con ACK obligatorio)
+## 7. Referencia de eventos
 
-Estos eventos requieren callback de ACK (`socket.timeout(8000).emitWithAck(...)`).
+### Cliente → servidor (todos con ACK)
 
-| Evento | Payload enviado | ACK de éxito | Descripción |
+| Evento | Payload | ACK de éxito | Descripción |
 |---|---|---|---|
-| `room:join` | `{ roomId }` | `{ ok: true, roomId, members, participants, iceServers }` | Verifica cuenta activa y existencia de la sala en Firestore. Cambiar de sala abandona la anterior; un ID inválido conserva la membresía actual. |
-| `room:leave` | `{ roomId }` | `{ ok: true }` | Sale de la sala actual, detiene el listener de cambios de Firestore y limpia estado AV si es la última pestaña del usuario. |
-| `message:send` | `{ roomId, text }` | `{ ok: true, message }` | Valida pertenencia y longitud (`1..2000` chars tras `trim()`). Persiste en Firestore antes de responder ACK y difundir `message:new`. |
-| `media:state` | `{ roomId, audioEnabled, videoEnabled }` | `{ ok: true, media: { uid, audioEnabled, videoEnabled } }` | Actualiza el estado de micrófono y cámara del usuario en la sala (para quien ya está conectado y para quienes entren después). |
+| `room:join` | `{ roomId, audioEnabled?, videoEnabled? }` | `{ ok, roomId, members, participants, presenterUid, iceServers }` | Verifica la cuenta y la sala en Firestore. Cambiar de sala abandona la anterior. Los booleanos opcionales fijan el estado inicial; si faltan, se conserva el de otra pestaña o queda en `false`. |
+| `room:leave` | `{ roomId }` | `{ ok }` | Sale de la sala. Si era la última pestaña del usuario, avisa `presence:left`. |
+| `message:send` | `{ roomId, text }` | `{ ok, message }` | `text` de 1 a 2000 caracteres tras `trim()`. Se guarda en Firestore antes de responder y difundir `message:new`. |
+| `media:state` | `{ roomId, audioEnabled?, videoEnabled? }` (al menos uno) | `{ ok, roomId, uid, audioEnabled, videoEnabled }` | Actualiza micrófono y cámara. Solo difunde `media:updated` si algo cambió. |
+| `screen:start` | `{ roomId }` | `{ ok, roomId, presenterUid }` | Marca a quien envía como presentador. `SCREEN_SHARE_BUSY` con `presenterUid` si otra persona presenta. |
+| `screen:stop` | `{ roomId }` | `{ ok, roomId, presenterUid }` | Termina la presentación de esta pestaña. `presenterUid` es quien presenta después (normalmente `null`). |
+| `webrtc:offer` | `{ roomId, to, sdp }` | `{ ok }` | `sdp` = `{ type: "offer", sdp }`, hasta 32 KB. |
+| `webrtc:answer` | `{ roomId, to, sdp }` | `{ ok }` | `sdp` = `{ type: "answer", sdp }`. |
+| `webrtc:ice-candidate` | `{ roomId, to, candidate }` | `{ ok }` | `candidate` = `RTCIceCandidateInit` (`candidate` de hasta 2048 caracteres, `sdpMid?`, `sdpMLineIndex?`, `usernameFragment?`). |
+| `auth:renew` | `{ token }` | `{ ok, expiresAt }` | Reemplaza el token del socket por uno vigente del mismo usuario. |
 
-### Estructura de `participants` e `iceServers` en `room:join`
+### Servidor → cliente
+
+| Evento | Payload | Quién lo recibe y cuándo |
+|---|---|---|
+| `presence:joined` | `{ roomId, uid, participant }` | Los demás, en la **primera** pestaña de ese usuario. `participant` trae perfil, `audioEnabled`, `videoEnabled` y `screenSharing`. |
+| `presence:left` | `{ roomId, uid }` | Los demás, cuando se va la **última** pestaña de ese usuario. Cerrar la `RTCPeerConnection` con ese `uid`. |
+| `media:updated` | `{ roomId, uid, audioEnabled, videoEnabled }` | Los demás, cuando alguien cambia su micrófono o cámara. |
+| `screen:started` | `{ roomId, uid }` | Los demás, cuando alguien empieza a presentar. |
+| `screen:stopped` | `{ roomId, uid, reason }` | Los demás, cuando termina la presentación. `reason`: `"stopped"` (la detuvo) o `"left"` (salió, cerró la pestaña o perdió la red). |
+| `message:new` | `{ id, roomId, authorId, authorName, text, createdAt }` | Los demás, tras guardar en Firestore. `createdAt` en ISO 8601. |
+| `room:updated` | `{ roomId, name }` | Cada socket de la sala al entrar y cuando cambia el nombre. |
+| `room:deleted` | `{ roomId }` | Todos los de la sala cuando se elimina. El servidor los saca de la sala. |
+| `webrtc:offer` / `webrtc:answer` | `{ roomId, from, fromSocketId, sdp }` | Solo las pestañas del usuario `to`. `from` lo pone el servidor desde el token: nunca se confía en uno enviado por el cliente. |
+| `webrtc:ice-candidate` | `{ roomId, from, fromSocketId, candidate }` | Igual que la anterior. |
+| `auth:expiring` | `{ expiresAt }` | Ese socket, 2 minutos antes de que venza su token. |
+
+### Estructura de la respuesta de `room:join`
 
 ```json
 {
   "ok": true,
   "roomId": "AbCdEfGhIjKlMnOpQrSt",
   "members": ["uid_ana", "uid_luis"],
+  "presenterUid": "uid_ana",
   "participants": [
     {
       "uid": "uid_ana",
       "username": "ana_23",
       "displayName": "Ana María Gómez",
       "avatarUrl": "https://...",
-      "audioEnabled": true,
-      "videoEnabled": true
+      "audioEnabled": false,
+      "videoEnabled": true,
+      "screenSharing": true
     },
     {
       "uid": "uid_luis",
       "username": "luis_m",
       "displayName": "Luis Martínez",
       "avatarUrl": null,
-      "audioEnabled": false,
-      "videoEnabled": true
+      "audioEnabled": true,
+      "videoEnabled": false,
+      "screenSharing": false
     }
   ],
   "iceServers": [
     { "urls": "stun:free.expressturn.com:3478" },
     {
-      "urls": [
-        "turn:free.expressturn.com:3478",
-        "turn:free.expressturn.com:80",
-        "turn:free.expressturn.com:443"
-      ],
-      "username": "<desde variable TURN_USERNAME>",
-      "credential": "<desde variable TURN_CREDENTIAL>"
+      "urls": ["turn:free.expressturn.com:3478", "turn:free.expressturn.com:80", "turn:free.expressturn.com:443"],
+      "username": "<variable TURN_USERNAME>",
+      "credential": "<variable TURN_CREDENTIAL>"
     }
   ]
 }
 ```
 
-### Códigos de error en ACK (`{ ok: false, code }`)
+### Códigos de error (`{ ok: false, code }`)
 
-* `INVALID_ROOM_ID`: `roomId` no tiene exactamente 20 caracteres alfanuméricos.
-* `ROOM_NOT_FOUND`: la sala no existe o está en eliminación (`deleting: true`).
-* `ACCOUNT_INACTIVE`: usuario sin perfil en Firestore o en proceso de eliminación.
-* `NOT_IN_ROOM`: el socket intentó enviar mensaje, estado o salir de una sala a la que no pertenece.
-* `INVALID_TEXT`: mensaje vacío o mayor a 2000 caracteres tras recortar espacios.
-* `INVALID_MEDIA_STATE`: `audioEnabled` o `videoEnabled` no son booleanos.
-* `DISCONNECTED`: el socket se desconectó mientras ingresaba a la sala.
-* `INTERNAL_ERROR`: fallo inesperado del servidor.
-
-*(Nota: un timeout del cliente en `message:send` no confirma si el mensaje se guardó en Firestore; el reenvío no es idempotente).*
-
----
-
-## 4. Eventos de Señalización WebRTC Cliente → Servidor → Par destino
-
-La señalización es **dirigida par a par (`to`)** dentro de la misma sala. El servidor **nunca** confía en un `from` enviado por el cliente: siempre asigna `from = socket.data.uid` desde el token verificado y verifica que ambos participantes estén activos en `room:${roomId}`.
-
-| Cliente → Servidor | Payload cliente | Servidor → Par (`to`) | Payload entregado al par |
-|---|---|---|---|
-| `webrtc:offer` | `{ roomId, to, sdp }` | `webrtc:offer` | `{ roomId, from, sdp }` |
-| `webrtc:answer` | `{ roomId, to, sdp }` | `webrtc:answer` | `{ roomId, from, sdp }` |
-| `webrtc:ice-candidate` | `{ roomId, to, candidate }` | `webrtc:ice-candidate` | `{ roomId, from, candidate }` |
-
-* **`sdp`**: objeto `RTCSessionDescriptionInit` (`{ type: "offer" | "answer", sdp: string }`), tamaño máximo de mensaje Socket.IO configurado en `64 KB` (`65536` bytes).
-* **`candidate`**: objeto `RTCIceCandidateInit` (`{ candidate: string, sdpMid?, sdpMLineIndex?, usernameFragment? }`).
-* **Soporte multipestaña:** si el usuario `to` tiene más de una pestaña en la sala, el servidor reenvía al conjunto de sockets de ese `to` dentro de `room:${roomId}`.
-* **Errores de señalización (`webrtc:error` → solo al emisor):** si la sala no coincide, el `to` es inválido o el destinatario ya no está en la sala, el servidor responde `{ event, code, to? }` con códigos: `INVALID_ROOM_ID`, `NOT_IN_ROOM`, `INVALID_TARGET`, `PEER_NOT_IN_ROOM`, `INVALID_SIGNAL_PAYLOAD`.
-
----
-
-## 5. Eventos Servidor → Participantes de la sala
-
-| Evento | Payload | Destinatarios y momento |
+| Código | Eventos | Significa |
 |---|---|---|
-| `presence:joined` | `{ roomId, uid, participant }` | A los demás sockets de la sala en la **primera** conexión de ese `uid`. Incluye perfil y estado AV inicial (`audioEnabled`, `videoEnabled`). |
-| `presence:left` | `{ roomId, uid }` | A los demás sockets de la sala al ejecutar `room:leave`, cambiar de sala o desconectarse la **última** pestaña de ese `uid`. El receptor debe cerrar su `RTCPeerConnection` con ese `uid`. |
-| `media:updated` | `{ roomId, uid, audioEnabled, videoEnabled }` | A los demás sockets de la sala cuando el participante cambia su micrófono o cámara mediante `media:state`. |
-| `message:new` | `{ id, roomId, authorId, authorName, text, createdAt }` | A los demás sockets de la sala tras confirmar escritura en Firestore (el autor lo recibe en el ACK de `message:send`). `createdAt` en ISO 8601. |
-| `room:updated` | `{ roomId, name }` | A cada socket de la sala al iniciar la escucha y cuando cambia el nombre de la sala. |
-| `room:deleted` | `{ roomId }` | A todos los conectados a esa sala (incluido el anfitrión) cuando la sala se marca en eliminación o desaparece; el servidor los expulsa de la sala. |
+| `INVALID_ROOM_ID` | Todos los de sala | `roomId` no tiene 20 caracteres alfanuméricos. |
+| `ROOM_NOT_FOUND` | `room:join` | La sala no existe o se está eliminando. |
+| `ACCOUNT_INACTIVE` | `room:join`, `message:send` | Usuario sin perfil o con la cuenta en eliminación. |
+| `NOT_IN_ROOM` | Todos menos `room:join` y `auth:renew` | El socket no está en esa sala. |
+| `DISCONNECTED` | `room:join` | El socket se desconectó mientras entraba. |
+| `INVALID_TEXT` | `message:send` | Mensaje vacío o de más de 2000 caracteres. |
+| `INVALID_MEDIA_STATE` | `media:state` | Ni `audioEnabled` ni `videoEnabled` son booleanos. |
+| `SCREEN_SHARE_BUSY` | `screen:start` | Otra persona (o pestaña) ya presenta. Incluye `presenterUid`. |
+| `INVALID_TARGET_UID` | `webrtc:*` | Falta `to`, está vacío o tiene más de 128 caracteres. |
+| `SELF_SIGNAL_NOT_ALLOWED` | `webrtc:*` | `to` es el mismo usuario que envía. |
+| `PEER_NOT_IN_ROOM` | `webrtc:*` | El destinatario ya no está en la sala. |
+| `INVALID_SDP` | `webrtc:offer`, `webrtc:answer` | `sdp` mal formado, de otro tipo o mayor de 32 KB. |
+| `INVALID_ICE_CANDIDATE` | `webrtc:ice-candidate` | Candidato mal formado. |
+| `AUTH_REQUIRED` | `auth:renew` | Falta el token. |
+| `INVALID_TOKEN` | `auth:renew` | Firebase no aceptó el token. |
+| `TOKEN_UID_MISMATCH` | `auth:renew` | El token es de otro usuario. |
+| `INTERNAL_ERROR` | Todos | Fallo inesperado del servidor (queda en los logs). |
+
+Un timeout del cliente en `message:send` no confirma si el mensaje se guardó; el reenvío no es idempotente.
 
 ---
 
-## 6. Endpoints REST relacionados (API principal)
+## 8. Endpoints REST relacionados
 
-Enviar `Authorization: Bearer <Firebase ID token>` a `https://backend-api-grupo3.onrender.com`:
+Con `Authorization: Bearer <Firebase ID token>` a `https://backend-api-grupo3.onrender.com` (detalle en [Swagger](https://backend-api-grupo3.onrender.com/api-docs/)):
 
-* **Salas (`US-06`, `US-07`, `US-08`):**
-  * `GET /api/rooms/:id` → `{ success, room }`; comparar `room.ownerId` con el UID actual.
-  * `PATCH /api/rooms/:id` con `{ name }` y `DELETE /api/rooms/:id` → `204` sin cuerpo (`403 HOST_REQUIRED` si no es anfitrión, `400 INVALID_ROOM_ID`, `404 ROOM_NOT_FOUND`, `401` sin sesión).
-* **Historial (`US-11`):**
-  * `GET /api/rooms/:id/messages?limit=50` → `{ success, messages, nextBefore }` (ordenadas de antigua a reciente; paginar con `&before=<nextBefore>` hasta `null`).
-* **Configuración STUN/TURN (`TS-03`):**
-  * `GET /api/webrtc/ice-servers` → `{ success: true, iceServers }` (`401 AUTH_REQUIRED` / `INVALID_TOKEN` sin sesión). Permite consultar los servidores ICE también desde REST sin exponer credenciales TURN en el repositorio ni en el código del frontend. Documentado en **Swagger v1.4.0** (`https://backend-api-grupo3.onrender.com/api-docs/`).
+- `GET /api/rooms/:id`, `PATCH /api/rooms/:id` con `{ name }` y `DELETE /api/rooms/:id` (US-06 a US-08).
+- `GET /api/rooms/:id/messages?limit=50&before=<cursor>` (US-11).
+- `GET /api/webrtc/ice-servers` → `{ success, iceServers }` (TS-03).
+
+Servicio de tiempo real, sin token: `GET /health` → `{ status, iceServersConfigured, connections, uptimeSeconds }`.
 
 ---
 
-## 7. Comprobación en producción (Sprint 4 · S4-C06 y S4-C07)
+## 9. Configuración (variables de entorno)
 
-1. Verificar salud de ambos servicios en Render:
-   * `GET https://backend-api-grupo3.onrender.com/api/health` → `200 OK`
-   * `GET https://backend-api-grupo3.onrender.com/api-docs/` → Swagger UI v`1.4.0` con tag **WebRTC**
-   * `GET https://salon-backend-realtime-indl.onrender.com/health` → `{"status":"ok","iceServersConfigured":2}`
-2. Conectar **4 participantes en producción** desde redes distintas (por ejemplo, Wi-Fi + datos móviles) a la misma sala.
-3. Confirmar en los logs en tiempo real de `salon-backend-realtime` en Render:
-   * Registro de `[socket] conectado`, `[room] join`, `[webrtc] offer`, `[webrtc] answer`, `[webrtc] ice-candidate`, `[media] state` y `[room] leave` / `[socket] desconectado`.
-4. Confirmar que al salir uno de los participantes se emite `presence:left`, se cierran las conexiones P2P asociadas y los demás lo dejan de ver sin afectar el resto de la llamada ni los mensajes del chat en otras salas.
+| Variable | Servicio | Ejemplo |
+|---|---|---|
+| `FRONTEND_ORIGIN` | Tiempo real | `https://miniproyecto-2-inky.vercel.app,https://miniproyecto-2-*-<equipo>.vercel.app`. Varios orígenes separados por comas; `*` vale por un fragmento de subdominio, para las vistas previas de Vercel. |
+| `STUN_URLS`, `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` o `ICE_SERVERS` | API y tiempo real | Servidores ICE. Nunca en el repositorio. |
+| `GOOGLE_APPLICATION_CREDENTIALS` | API y tiempo real | Ruta a la credencial de Firebase Admin (Secret File en Render). |
+
+---
+
+## 10. Prueba de estabilidad con 4 participantes durante 10 minutos (S5-C07)
+
+1. **Despertar los servicios** (Render gratuito tarda unos 50 s): abrir `GET /api/health` y `GET /health` del servicio de tiempo real hasta recibir `200`.
+2. **Sesiones nuevas:** los 4 participantes cierran sesión y vuelven a entrar justo antes de grabar.
+3. **Entrar en orden escalonado** a la misma sala, al menos uno desde otra red (datos móviles), y comprobar `connections: 4` (o más, si alguno tiene otra pestaña) en `/health`.
+4. **Durante los 10 minutos**, cada participante:
+   - apaga y prende el micrófono y la cámara varias veces seguidas;
+   - comparte pantalla y la detiene, una vez desde la app y otra desde el botón del navegador;
+   - uno sale y vuelve a entrar mientras alguien presenta (llegada tardía).
+5. **Comprobar** que nadie pierde el audio ni el video de los demás, que los íconos y «X está presentando» coinciden en las 4 pantallas y que la consola del navegador no muestra errores.
+6. **Logs de Render** del servicio de tiempo real: deben aparecer `[room] join`, `[webrtc] offer/answer`, `[media] state`, `[screen] start/stop` y ningún `Fallo en evento`. Guardar capturas al inicio y al final.
