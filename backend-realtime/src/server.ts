@@ -15,7 +15,8 @@ const app = initializeApp();
 
 const http = createServer((req, res) => {
   if (req.method === "GET" && req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
+    // Público y sin datos personales: Swagger UI lo puede consultar desde otro origen.
+    res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
     // Conexiones activas: sirve de evidencia durante la prueba de estabilidad (S5-C07).
     res.end(
       JSON.stringify({

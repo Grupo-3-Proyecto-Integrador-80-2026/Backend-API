@@ -2,6 +2,9 @@
 import path from "node:path";
 import swaggerJsdoc from "swagger-jsdoc";
 
+const REALTIME_URL = "https://salon-backend-realtime-indl.onrender.com";
+const EVENTS_DOC = "https://github.com/Grupo-3-Proyecto-Integrador-80-2026/Backend-API/blob/main/docs/eventos-socket.md";
+
 const errorExample = (code: string, message: string) => ({
   "application/json": {
     schema: { $ref: "#/components/schemas/Error" },
@@ -14,15 +17,24 @@ const options: swaggerJsdoc.Options = {
     openapi: "3.0.0",
     info: {
       title: "API · Salón de Estudio Colaborativo",
-      version: "1.4.0",
+      version: "1.5.0",
       description: [
         "API REST del Salón de Estudio Colaborativo (Proyecto Integrador I, Grupo 3).",
         "",
         "**Autenticación:** el frontend inicia sesión con Firebase Authentication (correo o Google) y envía el",
         "ID token en el encabezado `Authorization: Bearer <token>`. Las rutas privadas responden 401 sin un token válido.",
         "",
-        "**Tiempo real y WebRTC (TS-02 / TS-03):** la señalización P2P (SDP offers/answers, ICE candidates) y",
-        "la sincronización de presencia/micrófono/cámara se ejecutan en el servicio Socket.IO independiente (`docs/eventos-socket.md`).",
+        "**Tiempo real y WebRTC (TS-02, TS-03, US-13, US-14):** la señalización P2P (ofertas y respuestas SDP, candidatos ICE),",
+        "la presencia, el estado de micrófono y cámara, quién presenta la pantalla y la renovación del token se ejecutan en el",
+        `servicio Socket.IO independiente (${REALTIME_URL}). Ver la etiqueta **Tiempo real** y el contrato completo en \`docs/eventos-socket.md\`.`,
+        "",
+        "| Sprint 5 | Evento | Para qué |",
+        "|---|---|---|",
+        "| US-13 | `media:state` → `media:updated` | Cambiar micrófono o cámara y avisar a todos; quien entra tarde recibe el estado en `room:join`. |",
+        "| US-14 | `screen:start` → `screen:started` | Empezar a presentar (una persona a la vez; `SCREEN_SHARE_BUSY` si ya hay otra). |",
+        "| US-14 | `screen:stop` → `screen:stopped` | Dejar de presentar; también se envía con `reason: \"left\"` si quien presenta sale. |",
+        "| US-14 | `room:join` → `presenterUid`, `screenSharing` | Quien entra tarde sabe desde el inicio quién presenta. |",
+        "| S5-C07 | `auth:expiring` → `auth:renew` | Renovar el token de Firebase sin cortar la llamada. |",
         "",
         "**Errores:** todas las respuestas de error tienen `success: false`, un `code` estable para el frontend y un",
         "`message` en español listo para mostrar. Los errores de validación incluyen `errors` con el campo y cómo corregirlo."
@@ -44,8 +56,29 @@ const options: swaggerJsdoc.Options = {
       { name: "Salas", description: "Gestión de salas e historial de chat (TS-02, US-06 a US-11)" },
       { name: "WebRTC", description: "Configuración de servidores STUN/TURN para conexión P2P (TS-03, US-12)" },
       { name: "Firebase", description: "Base técnica: conexión con Firestore (TS-00)" },
-      { name: "Health", description: "Estado del servidor" }
+      { name: "Health", description: "Estado del servidor" },
+      {
+        name: "Tiempo real",
+        description: "Servicio Socket.IO separado de la API: salas, presencia, chat, señalización WebRTC, estados de micrófono y cámara, pantalla compartida y renovación del token (US-13, US-14). Los eventos no son REST; su contrato está en el documento enlazado.",
+        externalDocs: { description: "Contrato de eventos Socket.IO y WebRTC", url: EVENTS_DOC }
+      }
     ],
+    paths: {
+      "/health": {
+        servers: [{ url: REALTIME_URL, description: "Servicio de tiempo real en Render" }],
+        get: {
+          tags: ["Tiempo real"],
+          summary: "Estado del servicio de tiempo real",
+          description: "Sin token. Sirve para despertar el servicio antes de una sesión y para comprobar cuántas conexiones hay durante la prueba de estabilidad de 4 participantes (S5-C07).",
+          responses: {
+            "200": {
+              description: "Servicio disponible",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/RealtimeHealth" } } }
+            }
+          }
+        }
+      }
+    },
     components: {
       securitySchemes: {
         bearerAuth: {
@@ -56,6 +89,15 @@ const options: swaggerJsdoc.Options = {
         },
       },
       schemas: {
+        RealtimeHealth: {
+          type: "object",
+          properties: {
+            status: { type: "string", example: "ok" },
+            iceServersConfigured: { type: "integer", description: "Servidores STUN/TURN cargados desde variables de entorno.", example: 2 },
+            connections: { type: "integer", description: "Sockets conectados en este momento.", example: 4 },
+            uptimeSeconds: { type: "integer", description: "Segundos desde que arrancó el proceso.", example: 640 }
+          }
+        },
         IceServer: {
           type: "object",
           required: ["urls"],
