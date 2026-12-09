@@ -1,7 +1,11 @@
 import { Server, Socket } from "socket.io";
 import type { IceServerConfig } from "./ice";
 
-export class EventError extends Error {}
+export class EventError extends Error {
+  constructor(code: string, readonly details: Record<string, unknown> = {}) {
+    super(code);
+  }
+}
 
 export interface Message {
   id: string;
@@ -22,7 +26,11 @@ export interface ParticipantProfile {
 export interface ParticipantState extends ParticipantProfile {
   audioEnabled: boolean;
   videoEnabled: boolean;
+  screenSharing: boolean;
 }
+
+/** Por qué terminó una presentación: la detuvo quien presentaba o salió de la sala. */
+export type ScreenStopReason = "stopped" | "left";
 
 export interface SdpPayload {
   type: "offer" | "answer";
@@ -115,6 +123,23 @@ export function registerRoomEvents(
 ) {
   // Estado efímero de participantes conectados por sala (instancia única).
   const roomParticipants = new Map<string, Map<string, ParticipantState>>();
+  // Una sola persona presenta a la vez por sala. Se guarda el socket que presenta:
+  // si el usuario tiene otra pestaña abierta, cerrar la que presenta termina la presentación.
+  const roomPresenters = new Map<string, { uid: string; socketId: string }>();
+
+  function presenterOf(roomId: string): string | null {
+    return roomPresenters.get(roomId)?.uid ?? null;
+  }
+
+  function stopPresenting(socket: Socket, roomId: string, reason: ScreenStopReason) {
+    const presenter = roomPresenters.get(roomId);
+    if (!presenter || presenter.socketId !== socket.id) return;
+    roomPresenters.delete(roomId);
+    const participant = roomParticipants.get(roomId)?.get(presenter.uid);
+    if (participant) participant.screenSharing = false;
+    socket.to(`room:${roomId}`).emit("screen:stopped", { roomId, uid: presenter.uid, reason });
+    console.log(`[screen] stop room=${roomId} uid=${presenter.uid} reason=${reason}`);
+  }
 
   // Adaptador de una instancia: agrupar sockets por UID evita anunciar dos veces
   // al estudiante que abre la misma sala en varias pestañas.
@@ -149,6 +174,8 @@ export function registerRoomEvents(
       stopWatch?.();
       stopWatch = undefined;
       const channel = `room:${roomId}`;
+      // Antes de presence:left, para que los demás quiten la pantalla compartida primero.
+      stopPresenting(socket, roomId, "left");
       socket.leave(channel);
       if (!members(channel).has(uid)) {
         const roomMap = roomParticipants.get(roomId);
@@ -166,7 +193,11 @@ export function registerRoomEvents(
           ack({ ok: true, ...(await action(payload)) });
         } catch (error) {
           if (!(error instanceof EventError)) console.error("Fallo en evento", event, error);
-          ack({ ok: false, code: error instanceof EventError ? error.message : "INTERNAL_ERROR" });
+          ack(
+            error instanceof EventError
+              ? { ok: false, code: error.message, ...error.details }
+              : { ok: false, code: "INTERNAL_ERROR" }
+          );
         }
       });
     }
@@ -206,7 +237,12 @@ export function registerRoomEvents(
             ? payload.videoEnabled
             : (previous?.videoEnabled ?? false);
 
-        const participant: ParticipantState = { ...profile, audioEnabled, videoEnabled };
+        const participant: ParticipantState = {
+          ...profile,
+          audioEnabled,
+          videoEnabled,
+          screenSharing: presenterOf(roomId) === uid,
+        };
         roomMap.set(uid, participant);
 
         stopWatch = store.watch(
@@ -231,7 +267,13 @@ export function registerRoomEvents(
       }
 
       const participants = Array.from(roomParticipants.get(roomId)?.values() ?? []);
-      return { roomId, members: [...members(channel)], participants, iceServers };
+      return {
+        roomId,
+        members: [...members(channel)],
+        participants,
+        presenterUid: presenterOf(roomId),
+        iceServers,
+      };
     });
 
     handle("room:leave", async (payload) => {
@@ -264,21 +306,54 @@ export function registerRoomEvents(
       };
       roomMap!.set(uid, updated);
 
-      socket.to(`room:${roomId}`).emit("media:updated", {
-        roomId,
-        uid,
-        audioEnabled: updated.audioEnabled,
-        videoEnabled: updated.videoEnabled,
-      });
-      console.log(
-        `[media] state room=${roomId} uid=${uid} audio=${updated.audioEnabled} video=${updated.videoEnabled}`
-      );
+      // Repetir el mismo estado (doble clic, reintento tras un timeout) no se difunde otra vez.
+      if (
+        updated.audioEnabled !== participant.audioEnabled ||
+        updated.videoEnabled !== participant.videoEnabled
+      ) {
+        socket.to(`room:${roomId}`).emit("media:updated", {
+          roomId,
+          uid,
+          audioEnabled: updated.audioEnabled,
+          videoEnabled: updated.videoEnabled,
+        });
+        console.log(
+          `[media] state room=${roomId} uid=${uid} audio=${updated.audioEnabled} video=${updated.videoEnabled}`
+        );
+      }
       return {
         roomId,
         uid,
         audioEnabled: updated.audioEnabled,
         videoEnabled: updated.videoEnabled,
       };
+    });
+
+    // US-14: el video se reemplaza en el navegador (RTCRtpSender.replaceTrack), sin renegociar.
+    // El servidor solo sabe quién presenta, para que todos, incluido quien entra tarde, lo vean.
+    handle("screen:start", async (payload) => {
+      const roomId = readId(payload);
+      if (current !== roomId) throw new EventError("NOT_IN_ROOM");
+      const participant = roomParticipants.get(roomId)?.get(uid);
+      if (!participant) throw new EventError("NOT_IN_ROOM");
+
+      const presenter = roomPresenters.get(roomId);
+      if (presenter?.socketId === socket.id) return { roomId, presenterUid: uid };
+      if (presenter) throw new EventError("SCREEN_SHARE_BUSY", { presenterUid: presenter.uid });
+
+      roomPresenters.set(roomId, { uid, socketId: socket.id });
+      participant.screenSharing = true;
+      socket.to(`room:${roomId}`).emit("screen:started", { roomId, uid });
+      console.log(`[screen] start room=${roomId} uid=${uid}`);
+      return { roomId, presenterUid: uid };
+    });
+
+    handle("screen:stop", async (payload) => {
+      const roomId = readId(payload);
+      if (current !== roomId) throw new EventError("NOT_IN_ROOM");
+      // Detener dos veces (botón de la app y luego el del navegador) no es un error.
+      if (roomPresenters.get(roomId)?.socketId === socket.id) stopPresenting(socket, roomId, "stopped");
+      return { roomId, presenterUid: presenterOf(roomId) };
     });
 
     handle("webrtc:offer", async (payload) => {

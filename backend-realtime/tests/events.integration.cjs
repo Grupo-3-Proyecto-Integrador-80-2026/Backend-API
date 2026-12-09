@@ -240,3 +240,144 @@ test("TS-03: señalización WebRTC (offer/answer/ICE), estado AV con 4 pares, ai
     roomId: roomA, to: "maria", sdp: { type: "offer", sdp: "v=0" }
   })).code, "PEER_NOT_IN_ROOM");
 });
+test("US-13 y US-14: estados AV y pantalla compartida con 4 participantes, llegada tardía y cambios repetidos", { timeout: 10000 }, async (t) => {
+  const http = createServer();
+  const io = createSocketServer(http, "http://localhost", async (token) => ({
+    uid: token,
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  }));
+  const room = "S".repeat(20);
+  const other = "O".repeat(20);
+  registerRoomEvents(io, {
+    watch: () => () => {},
+    async check(_id, uid) {
+      return { uid, username: uid, displayName: `Est ${uid}`, avatarUrl: null };
+    },
+    async append() { throw new EventError("NOT_IMPLEMENTED"); },
+  });
+
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  t.after(() => io.close());
+
+  const connectUser = async (uid) => {
+    const s = connect(`http://127.0.0.1:${http.address().port}`, {
+      auth: { token: uid },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+    t.after(() => s.disconnect());
+    await once(s, "connect");
+    return s;
+  };
+  const record = (socket, event) => {
+    const list = [];
+    socket.on(event, (data) => list.push(data));
+    return list;
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+  const [ana, luis, sol, maria, anaTab, intruso] = await Promise.all(
+    ["ana", "luis", "sol", "maria", "ana", "intruso"].map(connectUser)
+  );
+
+  const anaJoin = await ana.emitWithAck("room:join", { roomId: room, audioEnabled: true, videoEnabled: true });
+  assert.equal(anaJoin.presenterUid, null);
+  assert.equal(anaJoin.participants[0].screenSharing, false);
+  await luis.emitWithAck("room:join", { roomId: room, audioEnabled: true, videoEnabled: true });
+  await sol.emitWithAck("room:join", { roomId: room });
+  await intruso.emitWithAck("room:join", { roomId: other });
+
+  const luisStarted = record(luis, "screen:started");
+  const solStarted = record(sol, "screen:started");
+  const anaStarted = record(ana, "screen:started");
+  const intrusoStarted = record(intruso, "screen:started");
+  const luisMedia = record(luis, "media:updated");
+
+  // Validaciones: fuera de la sala y sala incorrecta
+  assert.equal((await intruso.emitWithAck("screen:start", { roomId: room })).code, "NOT_IN_ROOM");
+  assert.equal((await ana.emitWithAck("screen:start", { roomId: "corto" })).code, "INVALID_ROOM_ID");
+
+  // Ana empieza a presentar: todos los demás lo saben, quien presenta solo recibe el ACK
+  const start = await ana.emitWithAck("screen:start", { roomId: room });
+  assert.deepEqual(start, { ok: true, roomId: room, presenterUid: "ana" });
+  // Pulsar otra vez no duplica el aviso
+  assert.equal((await ana.emitWithAck("screen:start", { roomId: room })).ok, true);
+
+  // Una sola persona presenta a la vez
+  assert.deepEqual(await luis.emitWithAck("screen:start", { roomId: room }), {
+    ok: false,
+    code: "SCREEN_SHARE_BUSY",
+    presenterUid: "ana",
+  });
+  // Detener sin estar presentando no cambia nada
+  assert.deepEqual(await luis.emitWithAck("screen:stop", { roomId: room }), {
+    ok: true,
+    roomId: room,
+    presenterUid: "ana",
+  });
+
+  // Luis silencia el micrófono mientras Ana presenta
+  await luis.emitWithAck("media:state", { roomId: room, audioEnabled: false });
+
+  // Llegada tardía: María ve desde el primer momento quién presenta y quién está silenciado
+  const mariaJoin = await maria.emitWithAck("room:join", { roomId: room });
+  assert.equal(mariaJoin.presenterUid, "ana");
+  const byUid = Object.fromEntries(mariaJoin.participants.map((p) => [p.uid, p]));
+  assert.equal(byUid.ana.screenSharing, true);
+  assert.equal(byUid.luis.audioEnabled, false);
+  assert.equal(byUid.luis.videoEnabled, true);
+  assert.equal(byUid.luis.screenSharing, false);
+  assert.equal(mariaJoin.participants.length, 4);
+
+  // Cambios repetidos: 20 veces micrófono, cámara y pantalla sin que se caiga nadie
+  const anaStopped = record(maria, "screen:stopped");
+  for (let i = 0; i < 20; i++) {
+    const on = i % 2 === 1;
+    await Promise.all([
+      sol.emitWithAck("media:state", { roomId: room, audioEnabled: on, videoEnabled: !on }),
+      ana.emitWithAck(on ? "screen:start" : "screen:stop", { roomId: room }),
+    ]);
+  }
+  // El mismo estado repetido no se difunde otra vez
+  const before = luisMedia.length;
+  await sol.emitWithAck("media:state", { roomId: room, audioEnabled: true, videoEnabled: false });
+  await settle();
+  assert.equal(luisMedia.length, before);
+
+  for (const socket of [ana, luis, sol, maria]) assert.equal(socket.connected, true);
+  assert.equal(anaStopped.length, 10);
+  assert.ok(anaStopped.every((e) => e.uid === "ana" && e.reason === "stopped"));
+  assert.equal(luisStarted.length, 11); // el inicio de Ana antes de la ronda y 10 dentro de ella
+  assert.equal(solStarted.length, 11);
+  assert.equal(anaStarted.length, 0);
+  assert.equal(intrusoStarted.length, 0);
+  // Tras la ronda, Ana quedó presentando y Sol con micrófono encendido y cámara apagada
+  const state = await maria.emitWithAck("room:join", { roomId: room });
+  assert.equal(state.presenterUid, "ana");
+  const sol2 = state.participants.find((p) => p.uid === "sol");
+  assert.deepEqual([sol2.audioEnabled, sol2.videoEnabled], [true, false]);
+
+  // Otra pestaña de Ana entra: no cambia quién presenta, pero esa pestaña no puede detenerlo
+  await anaTab.emitWithAck("room:join", { roomId: room });
+  assert.equal((await anaTab.emitWithAck("screen:start", { roomId: room })).code, "SCREEN_SHARE_BUSY");
+
+  // Cerrar la pestaña que presenta termina la presentación sin sacar a Ana de la sala
+  const presenceLeft = record(luis, "presence:left");
+  const stoppedByLeave = once(luis, "screen:stopped");
+  ana.disconnect();
+  assert.deepEqual((await stoppedByLeave)[0], { roomId: room, uid: "ana", reason: "left" });
+  await settle();
+  assert.equal(presenceLeft.length, 0);
+
+  // Ahora Luis puede presentar; si se desconecta, primero llega screen:stopped y luego presence:left
+  assert.equal((await luis.emitWithAck("screen:start", { roomId: room })).ok, true);
+  const order = [];
+  sol.on("screen:stopped", (e) => order.push(["screen:stopped", e.uid, e.reason]));
+  sol.on("presence:left", (e) => order.push(["presence:left", e.uid]));
+  const luisLeft = once(sol, "presence:left");
+  luis.disconnect();
+  await luisLeft;
+  assert.deepEqual(order, [["screen:stopped", "luis", "left"], ["presence:left", "luis"]]);
+  assert.equal((await sol.emitWithAck("room:join", { roomId: room })).presenterUid, null);
+});
