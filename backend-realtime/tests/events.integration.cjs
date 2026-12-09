@@ -417,6 +417,12 @@ test("S5-C07: aviso antes de vencer el token, renovación sin cortar la conexió
   assert.equal((await ana.emitWithAck("auth:renew", {})).code, "AUTH_REQUIRED");
   assert.equal((await ana.emitWithAck("auth:renew", { token: "malo" })).code, "INVALID_TOKEN");
   assert.equal((await ana.emitWithAck("auth:renew", { token: "luis@3600" })).code, "TOKEN_UID_MISMATCH");
+  // Reenviar el mismo token (o uno en caché) no alarga la sesión ni repite el aviso
+  let warnings = 0;
+  ana.on("auth:expiring", () => { warnings++; });
+  assert.equal((await ana.emitWithAck("auth:renew", { token: "ana@1" })).code, "TOKEN_NOT_NEWER");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(warnings, 0);
   const renewed = await ana.emitWithAck("auth:renew", { token: "ana@3600" });
   assert.equal(renewed.ok, true);
   assert.ok(Date.parse(renewed.expiresAt) > Date.now() + 3500 * 1000);

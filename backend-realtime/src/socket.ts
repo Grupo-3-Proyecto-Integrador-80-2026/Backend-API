@@ -90,6 +90,9 @@ export function createSocketServer(
       }
       if (!socket.connected) return;
       if (verified.uid !== socket.data.uid) return ack({ ok: false, code: "TOKEN_UID_MISMATCH" });
+      // Un token en caché no alarga la sesión; aceptarlo volvería a disparar auth:expiring
+      // de inmediato y cliente y servidor quedarían en un ciclo.
+      if (verified.exp * 1000 <= socket.data.expiresAt) return ack({ ok: false, code: "TOKEN_NOT_NEWER" });
       socket.data.expiresAt = verified.exp * 1000;
       schedule();
       console.log(`[socket] token renovado uid=${socket.data.uid} socket=${socket.id}`);
