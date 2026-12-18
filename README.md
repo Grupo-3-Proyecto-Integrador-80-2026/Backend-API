@@ -154,11 +154,21 @@ directorio-de-trabajo/
 | `POST` | `/api/auth/register` | Crear cuenta con correo y contraseña (Auth + perfil en Firestore) | Público | TS-01 / US-01 |
 | `GET` | `/api/users/username-availability?username=` | Consultar si un nombre de usuario está libre | Público | TS-01 / US-01 / US-02 |
 | `GET` | `/api/users/me` | Perfil del usuario autenticado (404 `PROFILE_NOT_FOUND` si aún no elige nombre de usuario) | Autenticado | TS-01 / US-02 / US-03 |
-| `DELETE` | `/api/users/me` | Eliminar cuenta, datos asociados y liberar username; devuelve 204 sin cuerpo | Autenticado | US-05 |
-| `PATCH` | `/api/users/me` | Editar parcialmente mi perfil; valida unicidad de username y correo | Autenticado | US-04 |
 | `POST` | `/api/users/me` | Completar el perfil después de «Continuar con Google» | Autenticado | TS-01 / US-02 |
+| `PATCH` | `/api/users/me` | Editar parcialmente mi perfil; valida unicidad de username y correo | Autenticado | US-04 |
+| `DELETE` | `/api/users/me` | Eliminar cuenta, datos asociados y liberar username; devuelve 204 sin cuerpo | Autenticado | US-05 |
 | `GET` | `/api/protected` | Verificación del ID token de Firebase | Autenticado | TS-01 |
 | `GET` | `/api/users` | Listado de usuarios | Solo Admin | Administración |
+| `GET` | `/api/rooms` | Listar solo las salas propias | Autenticado | US-06 |
+| `POST` | `/api/rooms` | Crear una sala con ID de invitación único | Autenticado | US-06 |
+| `GET` | `/api/rooms/{id}` | Validar el ID de invitación y obtener la sala | Autenticado | US-08 |
+| `PATCH` | `/api/rooms/{id}` | Renombrar una sala propia | Autenticado (anfitrión) | US-07 |
+| `DELETE` | `/api/rooms/{id}` | Eliminar una sala propia con todos sus mensajes | Autenticado (anfitrión) | US-07 |
+| `GET` | `/api/rooms/{id}/messages` | Historial de chat paginado (`limit` y `before`) | Autenticado | US-11 |
+| `GET` | `/api/webrtc/ice-servers` | Servidores STUN/TURN configurados para WebRTC | Autenticado | TS-03 |
+| `GET` | `/health` (servicio de tiempo real) | Estado del servicio Socket.IO, conexiones activas y `uptimeSeconds` | Público | S5-C07 |
+
+> `GET /health` pertenece al servicio de tiempo real (`http://localhost:3001/health` en local y `https://salon-backend-realtime-indl.onrender.com/health` en producción), no a la API REST. Todos los endpoints de la API y ese `/health` están documentados en Swagger (versión 1.5.0); `/api-docs` es la interfaz de Swagger UI.
 
 ### Flujos de autenticación
 
@@ -193,13 +203,29 @@ La política de salas/mensajes, el contrato requerido para TS-02, la recuperaci�
 
 Códigos: `VALIDATION_ERROR` e `INVALID_JSON` (400), `AUTH_REQUIRED` e `INVALID_TOKEN` (401), `FORBIDDEN` (403), `PROFILE_NOT_FOUND` y `NOT_FOUND` (404), `USERNAME_TAKEN`, `EMAIL_TAKEN` y `PROFILE_EXISTS` (409), `INTERNAL_ERROR` (500).
 
+### Eventos de tiempo real (Socket.IO)
+
+El servicio [`backend-realtime`](backend-realtime/README.md) se conecta con Socket.IO 4 usando `auth.token` (Firebase ID token). Todos los eventos cliente → servidor requieren ACK (`emitWithAck`); sin callback se ignoran. El contrato completo, payloads, códigos de error y diagramas están en [docs/eventos-socket.md](docs/eventos-socket.md).
+
+| Categoría | Eventos | Qué hace |
+|---|---|---|
+| Presencia y salas | `room:join` / `room:leave` → `presence:joined` / `presence:left`; `room:updated`, `room:deleted` | Entrar y salir de una sala. La presencia se cuenta por usuario: una sola vez aunque haya varias pestañas. `room:join` devuelve `members`, `participants`, `presenterUid` e `iceServers`. |
+| Chat | `message:send` → `message:new` | Guarda el mensaje en Firestore, lo devuelve en el ACK del autor y lo difunde a los demás. El historial se pagina por `GET /api/rooms/{id}/messages`. |
+| Video y señalización | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | Retransmite la señalización WebRTC P2P entre participantes de la misma sala. `from` y `fromSocketId` los deriva el servidor del token. |
+| Estados | `media:state` → `media:updated`; `screen:start` / `screen:stop` → `screen:started` / `screen:stopped`; `auth:expiring` → `auth:renew` | Micrófono y cámara (US-13), pantalla compartida (US-14) y renovación del token sin cortar la llamada (S5-C07). |
+
 ---
 
 ## 📖 Documentación Swagger / OpenAPI
 
-TS-02: [modelo de salas y mensajes](docs/modelo-salas.md), [contrato Socket.IO](docs/eventos-socket.md) y [ejecución y despliegue del servicio de tiempo real](backend-realtime/README.md). El CRUD HTTP de `/api/rooms` aparece en Swagger bajo **Salas**.
+Swagger 1.5.0 documenta los **17 endpoints REST** de la API (etiquetas **Authentication**, **Users**, **Salas**, **WebRTC**, **Firebase** y **Health**) y el `GET /health` del servicio de tiempo real bajo la etiqueta **Tiempo real**. La descripción general resume los eventos de chat, presencia, video y estados, y cada etiqueta enlaza con su documento de apoyo:
 
-Sprint 5 (US-13, US-14): el contrato de tiempo real incluye micrófono y cámara para quien entra tarde, pantalla compartida (`screen:*`) y renovación del token sin cortar la llamada (`auth:*`). Swagger 1.5.0 los resume bajo **Tiempo real** y documenta el `/health` del servicio Socket.IO.
+- [Modelo de salas y mensajes](docs/modelo-salas.md)
+- [Contrato de eventos Socket.IO y WebRTC](docs/eventos-socket.md)
+- [README y operación del servicio de tiempo real](backend-realtime/README.md)
+- [Eliminación de cuenta (US-05)](docs/US-05-eliminar-cuenta.md)
+
+El CRUD HTTP de `/api/rooms`, el historial de mensajes y la configuración ICE aparecen bajo **Salas** y **WebRTC**. Sprint 5 (US-13, US-14) incluye micrófono y cámara para quien entra tarde, pantalla compartida (`screen:*`) y renovación del token sin cortar la llamada (`auth:*`).
 
 La documentación interactiva de la API está disponible en:
 
@@ -223,6 +249,8 @@ El backend implementa una separación estricta de responsabilidades:
 - **`validators/`**: Esquemas de validación de entrada implementados con Zod.
 - **`utils/`**: Error HTTP con código y mensaje en español (`HttpError`).
 
+El servicio de tiempo real (`backend-realtime/`) es un proceso independiente con su propia arquitectura y variables de entorno; su documentación está en [backend-realtime/README.md](backend-realtime/README.md).
+
 ---
 
 ## 🌐 Despliegues en Producción (Render)
@@ -243,7 +271,17 @@ El proyecto cuenta con **dos servicios backend desplegados en Render**:
 
 > El servicio de tiempo real utiliza una URL independiente de la API REST principal.
 
-## 🧪 Pruebas locales con los emuladores de Firebase
+## 🧪 Pruebas
+
+```bash
+npm test
+npm run test:typecheck
+npm run build
+```
+
+`tests/swagger-coverage.test.ts` contrasta las rutas montadas en Express con `swaggerSpec`: falla si aparece un endpoint REST sin documentar (o una operación documentada que ya no existe) y comprueba que la descripción de Swagger incluya los eventos de chat, presencia, video y estados. Las pruebas del servicio de tiempo real se ejecutan en `backend-realtime` con `npm test`.
+
+### Pruebas locales con los emuladores de Firebase
 
 Para probar sin tocar el proyecto real (requiere Java):
 
