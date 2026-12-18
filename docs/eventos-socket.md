@@ -5,12 +5,28 @@ Namespace `/`, path `/socket.io`, cliente Socket.IO 4.x. Conectar a la URL HTTPS
 | Sprint | Qué agregó |
 |---|---|
 | 3 | Salas, presencia y chat (`room:*`, `presence:*`, `message:*`) |
-| 4 | Señalización WebRTC (`webrtc:*`) y estado de micrófono y cámara (`media:*`) |
+| 4 | Video y señalización WebRTC (`webrtc:*`) y estado de micrófono y cámara (`media:*`) |
 | 5 | Quién presenta la pantalla (`screen:*`) y renovación del token sin cortar la llamada (`auth:*`) |
 
-**Autenticación.** El token de Firebase Authentication viaja en `auth.token` del handshake, nunca en la URL ni en los eventos de sala. Si falta, `connect_error.message` vale `AUTH_REQUIRED`; si Firebase no lo acepta o está revocado, `INVALID_TOKEN`. Dos minutos antes de que venza, el servidor envía `auth:expiring` y el cliente responde con `auth:renew` (sección 6). Si no lo renueva, el servidor cierra el socket al vencer.
+**Autenticación.** El token de Firebase Authentication viaja en `auth.token` del handshake, nunca en la URL ni en los eventos de sala. Si falta, `connect_error.message` vale `AUTH_REQUIRED`; si Firebase no lo acepta o está revocado, `INVALID_TOKEN`. Dos minutos antes de que venza, el servidor envía `auth:expiring` y el cliente responde con `auth:renew` (sección 9). Si no lo renueva, el servidor cierra el socket al vencer.
 
-**ACK obligatorio.** Todos los eventos cliente → servidor esperan un callback de ACK (`socket.timeout(8000).emitWithAck(...)`). **Un evento enviado sin callback se ignora.** Toda respuesta trae `ok: true` o `ok: false` con un `code` (sección 7).
+**ACK obligatorio.** Todos los eventos cliente → servidor esperan un callback de ACK (`socket.timeout(8000).emitWithAck(...)`). **Un evento enviado sin callback se ignora.** Toda respuesta trae `ok: true` o `ok: false` con un `code` (sección 10).
+
+## Contenido
+
+1. [Arquitectura](#1-arquitectura)
+2. [Entrar a la sala y llegada tardía](#2-entrar-a-la-sala-y-llegada-tardía)
+3. [Presencia y pestañas](#3-presencia-y-pestañas)
+4. [Chat](#4-chat)
+5. [Video y señalización WebRTC](#5-video-y-señalización-webrtc)
+6. [Micrófono y cámara (US-13)](#6-micrófono-y-cámara-us-13)
+7. [Pantalla compartida (US-14)](#7-pantalla-compartida-us-14)
+8. [Salir de la sala](#8-salir-de-la-sala)
+9. [Renovar el token sin cortar la llamada (S5-C07)](#9-renovar-el-token-sin-cortar-la-llamada-s5-c07)
+10. [Referencia de eventos](#10-referencia-de-eventos)
+11. [Endpoints REST relacionados](#11-endpoints-rest-relacionados)
+12. [Configuración (variables de entorno)](#12-configuración-variables-de-entorno)
+13. [Prueba de estabilidad con 4 participantes durante 10 minutos (S5-C07)](#13-prueba-de-estabilidad-con-4-participantes-durante-10-minutos-s5-c07)
 
 ---
 
@@ -90,11 +106,93 @@ sequenceDiagram
     Note over A,B: Conexión P2P lista. Ana envía su pantalla por la pista de video
 ```
 
-**Cómo leerlo:** Beto no espera ningún evento para saber el estado de la sala: todo llega en la respuesta de `room:join` (paso 2). Luego negocia la conexión directa con cada participante (pasos 4 a 7).
+**Cómo leerlo:** Beto no espera ningún evento para saber el estado de la sala: todo llega en la respuesta de `room:join` (paso 2). Luego negocia la conexión directa con cada participante (pasos 4 a 7). La presencia entre pestañas se detalla en la sección 3, el chat en la 4 y la señalización de video en la 5.
 
 ---
 
-## 3. Micrófono y cámara (US-13)
+## 3. Presencia y pestañas
+
+La presencia se cuenta por **usuario**, no por socket. El servidor agrupa los sockets por UID: `presence:joined` se envía solo cuando entra la primera pestaña y `presence:left` solo cuando se va la última. Abrir la misma sala en dos pestañas no duplica el recuadro ni los avisos.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Ana (pestaña 1)
+    participant RT as Tiempo real
+    actor B as Beto
+
+    A->>RT: room:join { roomId }
+    RT-->>B: presence:joined { roomId, uid: "ana", participant }
+    Note over A: Abre la sala en una segunda pestaña
+    A->>RT: room:join { roomId } (misma cuenta)
+    Note over RT: No reenvía presence:joined:<br/>members y participants no se duplican
+    A->>RT: room:leave { roomId } (cierra una pestaña)
+    Note over RT: Ana sigue en la sala:<br/>no envía presence:left
+    A->>RT: room:leave { roomId } (cierra la última pestaña)
+    RT-->>B: presence:left { roomId, uid: "ana" }
+```
+
+- `presence:joined` lleva `{ roomId, uid, participant }`; `participant` incluye perfil, `audioEnabled`, `videoEnabled` y `screenSharing`. `presence:left` lleva solo `{ roomId, uid }`.
+- Repetir `room:join` en la misma sala es idempotente: no vuelve a anunciar ni duplica `members` o `participants`.
+- Entrar a otra sala con `room:join` abandona la anterior. Si era la última pestaña, los demás reciben `presence:left` de esa sala.
+- Al perder la red, el servidor procesa la desconexión del socket (`disconnecting`). El cliente debe volver a emitir `room:join` y reconstruir las conexiones WebRTC; si era su última pestaña, los demás ven `presence:left` y luego `presence:joined`.
+- `room:updated { roomId, name }` llega a cada socket al entrar en la sala y cuando el anfitrión la renombra. `room:deleted { roomId }` avisa cuando se elimina: el servidor saca al socket de la sala y el cliente debe volver al panel.
+
+---
+
+## 4. Chat
+
+`message:send` guarda el mensaje en Firestore antes de confirmar y difundir. El autor recibe el mensaje guardado en el ACK; los demás participantes de la sala lo reciben en `message:new`. El historial se consulta por REST con `GET /api/rooms/{id}/messages`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Ana
+    participant RT as Tiempo real
+    actor B as Beto
+    participant API as API REST
+
+    A->>RT: message:send { roomId, text }
+    RT->>RT: trim() y valida 1 a 2000 caracteres
+    RT->>RT: guarda en messages/{id} (Firestore)
+    RT-->>A: ACK { ok, message }
+    RT-->>B: message:new { id, roomId, authorId, authorName, text, createdAt }
+    Note over B: Muestra el mensaje sin consultar Firestore
+    B->>API: GET /api/rooms/{id}/messages?limit=50&before=<cursor>
+    API-->>B: { success, messages, nextBefore }
+```
+
+- `message` tiene `{ id, roomId, authorId, authorName, text, createdAt }`. `authorId` sale del token y `authorName` del perfil; el cliente no puede falsificarlos.
+- El ACK y `message:new` llevan el mismo objeto, así que el autor puede unirlo por `id` sin duplicarlo. `message:new` no se envía al socket que originó el mensaje.
+- El mensaje se guarda antes del ACK y del evento. Un timeout del cliente no confirma si se guardó: el reenvío no es idempotente.
+- `text` se recorta; vacío o de más de 2000 caracteres responde `INVALID_TEXT`.
+- Enviar en una sala a la que no pertenece el socket responde `NOT_IN_ROOM`; una cuenta sin perfil activo o en eliminación, `ACCOUNT_INACTIVE`; una sala inexistente, `ROOM_NOT_FOUND`.
+- Para el historial, unir páginas por `nextBefore` y ordenar por `createdAt` e `id`; el endpoint está en la sección 11.
+
+---
+
+## 5. Video y señalización WebRTC
+
+El servidor no procesa audio ni video: retransmite ofertas, respuestas y candidatos ICE entre los sockets de la misma sala. Cada participante abre una `RTCPeerConnection` con cada uno de los demás (malla P2P). El flujo de `offer` → `answer` → candidatos ICE está en el diagrama de la sección 2.
+
+| Evento | Payload cliente → servidor | Qué hace el servidor |
+|---|---|---|
+| `webrtc:offer` | `{ roomId, to, sdp: { type: "offer", sdp } }` | Envía `webrtc:offer { roomId, from, fromSocketId, sdp }` a las pestañas del usuario `to`. |
+| `webrtc:answer` | `{ roomId, to, sdp: { type: "answer", sdp } }` | Envía `webrtc:answer { roomId, from, fromSocketId, sdp }` a las pestañas del usuario `to`. |
+| `webrtc:ice-candidate` | `{ roomId, to, candidate }` | Envía `webrtc:ice-candidate { roomId, from, fromSocketId, candidate }` a las pestañas del usuario `to`. |
+
+- `from` y `fromSocketId` los pone el servidor desde el socket autenticado; nunca se confía en un `from` enviado por el cliente.
+- `to` es un **UID**, no un socket: si el destinatario tiene varias pestañas, todas reciben la señal. Si ya no está en la sala, `PEER_NOT_IN_ROOM`.
+- No se puede señalizar a uno mismo (`SELF_SIGNAL_NOT_ALLOWED`). `to` es obligatorio y de hasta 128 caracteres (`INVALID_TARGET_UID`).
+- `sdp` debe tener el tipo correcto (`offer` o `answer`) y un `sdp` de hasta 32 KB (`INVALID_SDP`).
+- `candidate` es un `RTCIceCandidateInit`: `candidate` obligatorio de hasta 2048 caracteres y, si existen, `sdpMid` y `sdpMLineIndex` válidos (`INVALID_ICE_CANDIDATE`).
+- Todos los ACK de `webrtc:*` son `{ ok: true }` si la señal se entregó.
+- El video de la cámara viaja por la pista de video de cada conexión. Al compartir pantalla, esa pista se reemplaza con `RTCRtpSender.replaceTrack()` sin renegociar SDP (sección 7).
+- Quien entra tarde pide `iceServers` y conoce a todos los participantes en el ACK de `room:join` (sección 2). Al recibir `presence:left` o `room:deleted`, el cliente cierra la `RTCPeerConnection` de ese par y detiene sus pistas locales.
+
+---
+
+## 6. Micrófono y cámara (US-13)
 
 ```mermaid
 sequenceDiagram
@@ -116,7 +214,7 @@ sequenceDiagram
 
 ---
 
-## 4. Pantalla compartida (US-14)
+## 7. Pantalla compartida (US-14)
 
 La pantalla **reemplaza la pista de video** en las conexiones que ya existen, con `RTCRtpSender.replaceTrack()`. No se crea una conexión nueva ni se renegocia SDP, así que la llamada no se corta. El servidor solo guarda quién presenta, para que todos, incluido quien entra tarde, lo sepan.
 
@@ -162,7 +260,7 @@ Reglas:
 
 ---
 
-## 5. Salir de la sala
+## 8. Salir de la sala
 
 ```mermaid
 sequenceDiagram
@@ -181,7 +279,7 @@ sequenceDiagram
 
 ---
 
-## 6. Renovar el token sin cortar la llamada (S5-C07)
+## 9. Renovar el token sin cortar la llamada (S5-C07)
 
 El token de Firebase dura una hora. Antes del Sprint 5, al vencer, el servidor cerraba el socket y el cliente rehacía toda la llamada. Ahora se renueva en caliente:
 
@@ -213,7 +311,17 @@ socket.on("auth:expiring", async () => {
 
 ---
 
-## 7. Referencia de eventos
+## 10. Referencia de eventos
+
+### Resumen por categoría
+
+| Categoría | Cliente → servidor | Servidor → cliente | Detalle |
+|---|---|---|---|
+| Presencia y salas | `room:join`, `room:leave` | `presence:joined`, `presence:left`, `room:updated`, `room:deleted` | Secciones 2, 3 y 8 |
+| Chat | `message:send` | `message:new` | Sección 4 |
+| Video y señalización | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | Sección 5 |
+| Estados de media y pantalla | `media:state`, `screen:start`, `screen:stop` | `media:updated`, `screen:started`, `screen:stopped` | Secciones 6 y 7 |
+| Sesión | `auth:renew` | `auth:expiring` | Sección 9 |
 
 ### Cliente → servidor (todos con ACK)
 
@@ -312,7 +420,7 @@ Un timeout del cliente en `message:send` no confirma si el mensaje se guardó; e
 
 ---
 
-## 8. Endpoints REST relacionados
+## 11. Endpoints REST relacionados
 
 Con `Authorization: Bearer <Firebase ID token>` a `https://backend-api-grupo3.onrender.com` (detalle en [Swagger](https://backend-api-grupo3.onrender.com/api-docs/)):
 
@@ -324,7 +432,7 @@ Servicio de tiempo real, sin token: `GET /health` → `{ status, iceServersConfi
 
 ---
 
-## 9. Configuración (variables de entorno)
+## 12. Configuración (variables de entorno)
 
 | Variable | Servicio | Ejemplo |
 |---|---|---|
@@ -334,7 +442,7 @@ Servicio de tiempo real, sin token: `GET /health` → `{ status, iceServersConfi
 
 ---
 
-## 10. Prueba de estabilidad con 4 participantes durante 10 minutos (S5-C07)
+## 13. Prueba de estabilidad con 4 participantes durante 10 minutos (S5-C07)
 
 1. **Despertar los servicios** (Render gratuito tarda unos 50 s): abrir `GET /api/health` y `GET /health` del servicio de tiempo real hasta recibir `200`.
 2. **Sesiones nuevas:** los 4 participantes cierran sesión y vuelven a entrar justo antes de grabar.
